@@ -22,9 +22,13 @@ module.exports = {
         { populate: ["idea_card", "user"] }
     );
 
-    const idea = comment.idea_card;
-    const user = comment.user;
-    const currentUserId = user.id;
+    const idea = comment?.idea_card;
+    const currentUserId = comment?.user?.id;
+    if (!idea || !currentUserId) return;
+
+    // Subscriptions on an idea are keyed by the idea id. Older rows were
+    // created with entityType "Comment", newer ones with "IdeaCard".
+    const ideaSubscriptionTypes = ["IdeaCard", "Comment"];
 
     // Get idea owner
     const ideaWithOwner = await strapi.entityService.findOne(
@@ -34,44 +38,38 @@ module.exports = {
     );
     const ideaOwnerId = ideaWithOwner?.ideaOwner?.id;
 
-    // Get all EXISTING active subscribers for this idea,
-    // excluding the commenter AND the idea owner (added separately below)
+    // Get all active subscribers (previous participants) for this idea
     const existingSubscriptions = await strapi.entityService.findMany(
         "api::subscription.subscription",
         {
           filters: {
             entityId: idea.id,
+            entityType: { $in: ideaSubscriptionTypes },
             active: true,
-            $and: [
-              { user: { id: { $ne: currentUserId } } },
-              { user: { id: { $ne: ideaOwnerId } } },
-            ],
           },
           populate: ["user"],
         }
     );
 
-    // Build unique set of user IDs to notify
+    // Build unique set of user IDs to notify: idea owner + participants,
+    // never the commenter themselves
     const usersToNotify = new Set();
-
-    // Add idea owner if they are not the commenter
-    if (ideaOwnerId && ideaOwnerId !== currentUserId) {
-      usersToNotify.add(ideaOwnerId);
-    }
-
-    // Add existing subscribers (already excludes commenter and owner)
+    if (ideaOwnerId) usersToNotify.add(ideaOwnerId);
     for (const sub of existingSubscriptions) {
-      if (sub.user?.id) {
-        usersToNotify.add(sub.user.id);
-      }
+      if (sub.user?.id) usersToNotify.add(sub.user.id);
     }
+    usersToNotify.delete(currentUserId);
 
-
-    // Subscribe the commenter if not already subscribed
+    // Subscribe the commenter if not already subscribed (an inactive
+    // subscription means they unsubscribed, so leave it alone)
     const commenterSubscription = await strapi.entityService.findMany(
         "api::subscription.subscription",
         {
-          filters: { user: { id: currentUserId }, entityId: idea.id },
+          filters: {
+            user: { id: currentUserId },
+            entityId: idea.id,
+            entityType: { $in: ideaSubscriptionTypes },
+          },
           limit: 1,
         }
     );
@@ -92,7 +90,7 @@ module.exports = {
     const newEvent = await strapi.entityService.create("api::event.event", {
       data: {
         action: "Commented",
-        entityName: ideaWithOwner.ideaName,
+        entityName: ideaWithOwner?.ideaName ?? idea.ideaName,
         content: commentText,
         entityType: "Comment",
         entityId: idea.id,

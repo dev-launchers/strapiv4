@@ -1,7 +1,6 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, APIRequestContext } from '@playwright/test';
 import { api, strapiConnect } from './utils';
 import config from '../init/config';
-import { createTextChangeRange } from 'typescript';
 
 
 let notificationIdeaId = 0;
@@ -57,31 +56,97 @@ test.describe('/api/notification', () => {
         expect(notificationRead.data.attributes.readDateTime).toBe(readDateTime);
     });
 
-    test("Create new notification on comment create", async ({ request }) => {
-        // Create a new comment on the previously created IdeaCard
-        const newComment = await api(request).post("/api/comments", {
-            author: "tester2",
-            idea_card: { id: notificationIdeaId },
-            text: "This is a test comment"
+    test.describe("comment notifications", () => {
+        let user2Request: APIRequestContext;
+
+        // Notifications in the current user's feed caused by a given comment
+        const commentNotifications = async (req, commentId) => {
+            const notifications = await api(req).get("/api/notifications?populate=event,user&pagination[pageSize]=100");
+            return notifications.data.filter(
+                (item) =>
+                    item.attributes.event?.data?.attributes?.entityType === "Comment" &&
+                    item.attributes.event?.data?.attributes?.originatedEntityId === commentId
+            );
+        };
+
+        test.beforeAll(async ({ playwright }) => {
+            const anon = await playwright.request.newContext({ baseURL: process.env.URL });
+            const login = await anon.post("/api/auth/local", {
+                data: { identifier: config.user2.username, password: config.user2.password },
+            });
+            expect(login.status()).toBe(200);
+            const { jwt } = await login.json();
+            await anon.dispose();
+            user2Request = await playwright.request.newContext({
+                baseURL: process.env.URL,
+                extraHTTPHeaders: { Authorization: `Bearer ${jwt}` },
+            });
         });
-        const newCommentId = newComment.id;
 
-        // Fetch notifications after the comment is created
-        const notifications = await api(request).get("/api/notifications?populate=event,user");
+        test.afterAll(async () => {
+            await user2Request?.dispose();
+        });
 
-        // Filter the notification related to the comment using the comment ID
+        test("Idea owner is notified when another user comments, commenter is not", async ({ request }) => {
+            // tester2 comments on tester's idea (tester is the idea owner)
+            const newComment = await api(user2Request).post("/api/comments", {
+                idea_card: { id: notificationIdeaId },
+                text: "Comment from tester2",
+            });
+
+            const ownerNotifications = await commentNotifications(request, newComment.id);
+            expect(ownerNotifications).toHaveLength(1);
+            expect(ownerNotifications[0].attributes.event.data.attributes.action).toBe("Commented");
+            expect(ownerNotifications[0].attributes.event.data.attributes.entityId).toBe(notificationIdeaId);
+            expect(ownerNotifications[0].attributes.readDateTime).toBeNull();
+
+            expect(await commentNotifications(user2Request, newComment.id)).toHaveLength(0);
+        });
+
+        test("Previous participant is notified, comment author is not", async ({ request }) => {
+            // tester (owner) comments; tester2 participated in the previous test
+            const newComment = await api(request).post("/api/comments", {
+                idea_card: { id: notificationIdeaId },
+                text: "Reply from the owner",
+            });
+
+            expect(await commentNotifications(request, newComment.id)).toHaveLength(0);
+
+            const participantNotifications = await commentNotifications(user2Request, newComment.id);
+            expect(participantNotifications).toHaveLength(1);
+            expect(participantNotifications[0].attributes.event.data.attributes.content).toBe("Reply from the owner");
+        });
+
+        test("Editing a comment does not create notifications", async ({ request }) => {
+            const newComment = await api(user2Request).post("/api/comments", {
+                idea_card: { id: notificationIdeaId },
+                text: "Original text",
+            });
+            const before = await commentNotifications(request, newComment.id);
+            expect(before).toHaveLength(1);
+
+            await api(user2Request).put(`/api/comments/${newComment.id}`, { text: "Edited text" });
+
+            expect(await commentNotifications(request, newComment.id)).toHaveLength(1);
+            expect(await commentNotifications(user2Request, newComment.id)).toHaveLength(0);
+        });
+    });
+
+    test("Comment notification can be marked as read", async ({ request }) => {
+        // Notification for the idea owner (tester), created by tester2's comment above
+        const notifications = await api(request).get("/api/notifications?populate=event,user&pagination[pageSize]=100");
+
         const notification = notifications.data.reverse().find(
             (item) =>
                 item.attributes.event?.data?.attributes?.entityId == notificationIdeaId &&
-                item.attributes.event?.data?.attributes?.originatedEntityId === newCommentId &&
-                item.attributes.event?.data?.attributes?.entityType === "Comment"
+                item.attributes.event?.data?.attributes?.entityType === "Comment" &&
+                item.attributes.readDateTime === null
         );
 
         // Schema Checks
         expect(notification).toBeDefined();
         expect(notification.attributes.event.data.attributes.action).toBe("Commented");
-        expect(notification.attributes.event.data.attributes.content).toBe("This is a test comment");
-        //expect(notification.attributes.user.data.attributes.user).toBe(config.user.username);
+        expect(notification.attributes.user.data.attributes.username).toBe(config.user.username);
         expect(notification.attributes.readDateTime).toBeNull();
 
         // Update the notification as read and check the readDateTime

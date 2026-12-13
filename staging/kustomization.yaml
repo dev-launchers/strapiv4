@@ -7,4 +7,4 @@ bases:
 images:
 - name: devlaunchers/strapi
   newName: devlaunchers/strapi
-  newTag: f0c494f-202608231512 # {"$imagepolicy": "strapiv4-staging:strapi:tag"}
+  newTag: d7b56ad-202612131731 # {"$imagepolicy": "strapiv4-staging:strapi:tag"}
